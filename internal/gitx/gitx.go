@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/asriel-dev-apps/metsuke/internal/store"
+	"github.com/asriel-dev-apps/specto/internal/store"
 )
 
 type Client struct{}

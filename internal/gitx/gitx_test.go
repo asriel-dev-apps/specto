@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/asriel-dev-apps/metsuke/internal/store"
+	"github.com/asriel-dev-apps/specto/internal/store"
 )
 
 func TestWorktreeItemsExcludeCleanPrimaryIncludeLinked(t *testing.T) {

@@ -1,4 +1,4 @@
-module github.com/asriel-dev-apps/metsuke
+module github.com/asriel-dev-apps/specto
 
 go 1.25.0
 

@@ -1,4 +1,4 @@
-# Metsuke M1 詳細設計 — TUIコア（inventory + Queue + Review）
+# Specto M1 詳細設計 — TUIコア（inventory + Queue + Review）
 
 作成: 2026-07-05 ／ ステータス: 実装待ち（system-design.md の M1 に対応）
 
@@ -6,7 +6,7 @@
 
 入れる:
 
-- **リポジトリ登録CLI**: `metsuke repo add <path>` / `metsuke repo list` / `metsuke repo remove <path>`。SQLiteに保存。`github_owner/github_name` は `origin` リモートURLから自動導出（導出できなければNULL＝ローカルのみ）
+- **リポジトリ登録CLI**: `specto repo add <path>` / `specto repo list` / `specto repo remove <path>`。SQLiteに保存。`github_owner/github_name` は `origin` リモートURLから自動導出（導出できなければNULL＝ローカルのみ）
 - **inventory**: 各repoの worktree 列挙 + 差分サイズ算出、GitHub オープンPR取得 → `review_items` へ upsert
 - **Queue ビュー**: worktree/PR統合一覧。列 = kind・リポ名・タイトル(ブランチ/PR番号)・±行数・CI状態・経過時間・agent。`updated_at` 降順（優先度スコアはM3）
 - **Review ビュー**: unified diff 表示、hunk/ファイル単位ナビゲーション、シンタックスハイライト、ファイル単位の折りたたみ
@@ -37,8 +37,8 @@
 ## パッケージ構成
 
 ```
-metsuke/
-├── cmd/metsuke/main.go      # エントリポイント、repo サブコマンド分岐
+specto/
+├── cmd/specto/main.go      # エントリポイント、repo サブコマンド分岐
 ├── internal/
 │   ├── store/               # SQLite: スキーマ作成、repos/review_items の CRUD
 │   ├── gitx/                # git CLI ラッパ: worktree列挙、merge-base、diff、numstat
@@ -53,7 +53,7 @@ metsuke/
 
 system-design.md のSQLiteスキーマをそのまま実装する（`annotations` / `comments` テーブルもスキーマだけ作成し、M1では未使用）。
 
-- DBパス: `~/.local/share/metsuke/metsuke.db`（ディレクトリは初回起動時に作成）
+- DBパス: `~/.local/share/specto/specto.db`（ディレクトリは初回起動時に作成）
 - `review_items.review_state`: PR は GitHub の `reviewDecision` 由来、worktree 項目は `open` 固定
 
 ## 主要ロジック
@@ -110,7 +110,7 @@ system-design.md のSQLiteスキーマをそのまま実装する（`annotations
 ## 受け入れ基準
 
 - `CGO_ENABLED=0 go build ./...` / `go vet ./...` / `go test ./...` がすべてグリーン
-- 実リポジトリで `metsuke repo add <path>` → `metsuke` 起動 → worktree 項目が Queue に表示され、Review で diff が読める
+- 実リポジトリで `specto repo add <path>` → `specto` 起動 → worktree 項目が Queue に表示され、Review で diff が読める
 - `gh auth login` 済み環境で PR が Queue に並ぶ。オフラインでも worktree 側は全機能動作
 - 起動は SQLite キャッシュの即描画が先行し、ネットワーク取得を待たない
 

@@ -8,9 +8,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/asriel-dev-apps/metsuke/internal/ghx"
-	"github.com/asriel-dev-apps/metsuke/internal/gitx"
-	"github.com/asriel-dev-apps/metsuke/internal/store"
+	"github.com/asriel-dev-apps/specto/internal/ghx"
+	"github.com/asriel-dev-apps/specto/internal/gitx"
+	"github.com/asriel-dev-apps/specto/internal/store"
 )
 
 type Git interface {

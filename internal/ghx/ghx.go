@@ -65,7 +65,7 @@ func (c Client) OpenPullRequests(ctx context.Context, owner, name string) ([]Pul
 		return nil, err
 	}
 	const query = `
-query MetsukeOpenPullRequests($owner: String!, $name: String!) {
+query SpectoOpenPullRequests($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     pullRequests(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
       nodes {

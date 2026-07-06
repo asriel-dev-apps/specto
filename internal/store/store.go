@@ -45,7 +45,7 @@ func DefaultPath() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".local", "share", "metsuke", "metsuke.db"), nil
+	return filepath.Join(home, ".local", "share", "specto", "specto.db"), nil
 }
 
 func OpenDefault() (*DB, error) {

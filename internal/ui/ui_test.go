@@ -7,8 +7,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/asriel-dev-apps/metsuke/internal/inventory"
-	"github.com/asriel-dev-apps/metsuke/internal/store"
+	"github.com/asriel-dev-apps/specto/internal/inventory"
+	"github.com/asriel-dev-apps/specto/internal/store"
 )
 
 const uiDiff = `diff --git a/a.txt b/a.txt

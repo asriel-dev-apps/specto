@@ -10,11 +10,11 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/asriel-dev-apps/metsuke/internal/ghx"
-	"github.com/asriel-dev-apps/metsuke/internal/gitx"
-	"github.com/asriel-dev-apps/metsuke/internal/inventory"
-	"github.com/asriel-dev-apps/metsuke/internal/store"
-	"github.com/asriel-dev-apps/metsuke/internal/ui"
+	"github.com/asriel-dev-apps/specto/internal/ghx"
+	"github.com/asriel-dev-apps/specto/internal/gitx"
+	"github.com/asriel-dev-apps/specto/internal/inventory"
+	"github.com/asriel-dev-apps/specto/internal/store"
+	"github.com/asriel-dev-apps/specto/internal/ui"
 )
 
 func main() {
@@ -45,7 +45,7 @@ func run(args []string) error {
 
 func runRepo(ctx context.Context, db *store.DB, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: metsuke repo add <path> | list | remove <path>")
+		return errors.New("usage: specto repo add <path> | list | remove <path>")
 	}
 
 	switch args[0] {
@@ -56,7 +56,7 @@ func runRepo(ctx context.Context, db *store.DB, args []string) error {
 			return err
 		}
 		if fs.NArg() != 1 {
-			return errors.New("usage: metsuke repo add <path>")
+			return errors.New("usage: specto repo add <path>")
 		}
 		p, err := filepath.Abs(fs.Arg(0))
 		if err != nil {
@@ -72,7 +72,7 @@ func runRepo(ctx context.Context, db *store.DB, args []string) error {
 			return err
 		}
 		if fs.NArg() != 0 {
-			return errors.New("usage: metsuke repo list")
+			return errors.New("usage: specto repo list")
 		}
 		repos, err := db.ListRepos(ctx)
 		if err != nil {
@@ -89,7 +89,7 @@ func runRepo(ctx context.Context, db *store.DB, args []string) error {
 			return err
 		}
 		if fs.NArg() != 1 {
-			return errors.New("usage: metsuke repo remove <path>")
+			return errors.New("usage: specto repo remove <path>")
 		}
 		p, err := filepath.Abs(fs.Arg(0))
 		if err != nil {

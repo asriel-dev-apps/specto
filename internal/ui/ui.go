@@ -11,9 +11,9 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"github.com/asriel-dev-apps/metsuke/internal/diffview"
-	"github.com/asriel-dev-apps/metsuke/internal/inventory"
-	"github.com/asriel-dev-apps/metsuke/internal/store"
+	"github.com/asriel-dev-apps/specto/internal/diffview"
+	"github.com/asriel-dev-apps/specto/internal/inventory"
+	"github.com/asriel-dev-apps/specto/internal/store"
 )
 
 type Git interface {

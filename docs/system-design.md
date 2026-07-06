@@ -1,13 +1,13 @@
-# Metsuke システム設計書
+# Specto システム設計書
 
 作成: 2026-07-05 ／ ステータス: ドラフト（product-spec.md に対応）
 
 ## 技術選定
 
 - **言語/TUI**: Go + Bubble Tea (+ lipgloss / bubbles)
-  - 理由: 単一バイナリ配布、起動速度・入力レイテンシ要件（<150ms）を満たす、TUIエコシステムが最も厚い。将来 wish で `ssh metsuke.dev` デモ配信も可能（マーケティング資産）
+  - 理由: 単一バイナリ配布、起動速度・入力レイテンシ要件（<150ms）を満たす、TUIエコシステムが最も厚い。将来 wish で `ssh specto.dev` デモ配信も可能（マーケティング資産）
   - 代替: Rust + ratatui（性能は上だが開発速度で Go を優先。ホットパスで問題が出た箇所のみ再検討）
-- **ローカル状態**: SQLite（単一ファイル、`~/.local/share/metsuke/`）
+- **ローカル状態**: SQLite（単一ファイル、`~/.local/share/specto/`）
 - **git操作**: `git` CLI のサブプロセス実行（worktree/diff/merge は git 本体に委譲し互換性問題を回避。ライブラリ内蔵はしない）
 - **GitHub**: GraphQL API（PRキュー一括取得、ETag/If-None-Modifiedでポーリング節約）。認証は `gh auth token` を再利用し、無ければ device flow
 - **LLM**: プロバイダ抽象化レイヤー（Claude API 既定 / OpenAI / ローカル / 無効）。Pro はクラウド経由のマネージド呼び出し、BYOK は直接呼び出し
@@ -15,7 +15,7 @@
 ## 全体構成
 
 ```
-┌──────────────────────────── metsuke (単一バイナリ) ────────────────────────────┐
+┌──────────────────────────── specto (単一バイナリ) ────────────────────────────┐
 │  ui/        Bubble Tea ビュー: Queue / Review / Detail / Settings              │
 │  core/      inventory: worktree列挙 + PR取得 → 統合キュー (SQLite)             │
 │             priority: 優先度スコア合成 (リスク/サイズ/経過時間/CI)             │
@@ -25,7 +25,7 @@
 │  watch/     fsnotify (worktree変化), PRポーリング                             │
 └────────────────────────────────────────────────────────────────────────────────┘
                      │ (Pro のみ, オプトイン)
-              [Metsuke Cloud]  マネージドAI注釈プロキシ / 設定同期 / レビュー統計
+              [Specto Cloud]  マネージドAI注釈プロキシ / 設定同期 / レビュー統計
 ```
 
 クラウドは薄いプロキシ+集計のみ。コード本文はAI注釈の推論時にのみ通過し、保存しない（この不保存をプライバシーポリシーの中心に置く）。
@@ -74,7 +74,7 @@ CREATE TABLE comments (
 ## 主要フロー
 
 ### 起動〜トリアージ
-1. `metsuke` 起動 → SQLiteから前回状態を即描画（体感ゼロ起動）
+1. `specto` 起動 → SQLiteから前回状態を即描画（体感ゼロ起動）
 2. 並行で inventory 更新: 各repoの `git worktree list --porcelain` + `git diff --stat` / GitHub GraphQL でPR一覧
 3. priority で並べ替えて Queue ビュー更新。注釈済み項目はリスクsummaryを行内表示
 
@@ -85,9 +85,9 @@ CREATE TABLE comments (
 
 ### アクション
 - PR項目: `R` でレビュー送信（approve / request-changes / comment）、`M` でマージ（確認ダイアログ）
-- worktree項目: `F` で**エージェント差し戻し** — draftコメントを `.metsuke/feedback.md` に構造化出力:
+- worktree項目: `F` で**エージェント差し戻し** — draftコメントを `.specto/feedback.md` に構造化出力:
   ```markdown
-  # Review feedback (metsuke)
+  # Review feedback (specto)
   ## src/foo.ts:42-58
   この分岐は X の場合に未処理。テスト追加も必要。
   ```
@@ -98,13 +98,13 @@ CREATE TABLE comments (
 1. 対象diffを hunk 単位に分割、大きい場合はファイル単位に段階化（コスト制御。1差分あたりの入力上限を設ける）
 2. 構造化出力（JSON Schema強制）で {risks, intent_summary, test_impact} を取得。検証失敗はリトライ1回
 3. `diff_hash` でキャッシュ。rebase等で差分が変わったら再生成
-4. 呼び出し経路: Pro=Metsuke Cloud経由（APIキー不要・クレジット消費）、BYOK=ローカルから直接
+4. 呼び出し経路: Pro=Specto Cloud経由（APIキー不要・クレジット消費）、BYOK=ローカルから直接
 
 ## セキュリティ / プライバシー
 
 - GitHubトークンは gh CLI に委譲（自前保存しない）。BYOK キーはOSキーチェーン
 - コードの外部送信は F4 実行時のみ。初回実行時に送信先とデータ保持ポリシーを明示するダイアログ
-- Metsuke Cloud はコード本文・差分を永続化しない（注釈結果とメタデータのみ）
+- Specto Cloud はコード本文・差分を永続化しない（注釈結果とメタデータのみ）
 
 ## MVPマイルストーン
 
@@ -112,7 +112,7 @@ CREATE TABLE comments (
 - **M2**: アクション一式（GitHubレビュー投稿・マージ・エージェント差し戻し）
 - **M3**: AI注釈（BYOK直接呼び出しのみ）+ 優先度スコア
 - **M4**: 磨き込み（速度計測・キーマップ設定・テーマ）→ OSS公開 + Show HN
-- **M5**（KPI達成後）: Metsuke Cloud（マネージド注釈・統計・同期）= Pro 課金開始
+- **M5**（KPI達成後）: Specto Cloud（マネージド注釈・統計・同期）= Pro 課金開始
 
 M1〜M4 で4〜6週想定。課金インフラは KPI 通過後にしか作らない（先に配布とコミュニティ）。
 
@@ -126,5 +126,5 @@ M1〜M4 で4〜6週想定。課金インフラは KPI 通過後にしか作ら�
 ## 未決事項（実装前に決める）
 
 1. エージェント検出の方法（worktreeブランチ名規約 / Claude Code hooks / プロセス検出のどこまでやるか）— M1では「検出できたら表示」の緩い扱い
-2. Metsuke Cloud の基盤（Workers+D1 が個人的推奨だが M5 時点で再評価）
+2. Specto Cloud の基盤（Workers+D1 が個人的推奨だが M5 時点で再評価）
 3. side-by-side レンダリングの実装コスト（M1では unified のみでも可）

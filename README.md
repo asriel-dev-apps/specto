@@ -1,10 +1,10 @@
-# Metsuke（目付）
+# Specto
 
 > The review command center for the agent era.
 
 並列AIエージェント時代のレビュー管制塔TUI。ローカル git worktree の差分と GitHub のオープンPRを単一のレビューキューに統合し、トリアージ→レビューをターミナル内で完結させる。
 
-目付＝江戸幕府の監察役。生成物を検分する役割そのもの。姉妹プロダクト [Sekisho（関所）](../sekisho) と世界観を共有する。
+名前はラテン語 spectō（注視する・検分する。inspect / spectator の語源）に由来。生成物を検分する道具そのもの。姉妹プロダクト [Sekisho（関所）](../sekisho) と世界観を共有する。
 
 ## ステータス
 
@@ -17,7 +17,7 @@ M1（TUIコア: inventory + Queue / Review ビュー、読み取り専用）実�
 ## 構成
 
 ```
-cmd/metsuke/        エントリポイント、repo サブコマンド
+cmd/specto/        エントリポイント、repo サブコマンド
 internal/store/     SQLite（repos / review_items）
 internal/gitx/      git CLI ラッパ（worktree 列挙・diff）
 internal/ghx/       GitHub（go-gh 経由の PR 一覧・diff 取得）
@@ -37,10 +37,10 @@ go test ./...
 ## 手動確認
 
 ```sh
-go build -o metsuke ./cmd/metsuke
-./metsuke repo add ~/path/to/repo   # リポジトリ登録（SQLiteに保存）
-./metsuke repo list
-./metsuke                           # TUI起動: j/k 移動、enter でレビュー、r 更新、q 終了
+go build -o specto ./cmd/specto
+./specto repo add ~/path/to/repo   # リポジトリ登録（SQLiteに保存）
+./specto repo list
+./specto                           # TUI起動: j/k 移動、enter でレビュー、r 更新、q 終了
 ```
 
 GitHub PR をキューに出すには `gh auth login` 済みであること（認証は gh CLI を再利用）。オフラインでも worktree 側は全機能動作する。
