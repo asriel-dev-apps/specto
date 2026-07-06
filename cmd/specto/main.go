@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/asriel-dev-apps/specto/internal/config"
 	"github.com/asriel-dev-apps/specto/internal/ghx"
 	"github.com/asriel-dev-apps/specto/internal/gitx"
 	"github.com/asriel-dev-apps/specto/internal/inventory"
@@ -18,6 +20,8 @@ import (
 	"github.com/asriel-dev-apps/specto/internal/ui"
 	"github.com/asriel-dev-apps/specto/internal/watch"
 )
+
+var version = "dev"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -27,20 +31,49 @@ func main() {
 }
 
 func run(args []string) error {
+	if len(args) > 0 && args[0] == "repo" {
+		db, err := store.OpenDefault()
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		return runRepo(context.Background(), db, args[1:])
+	}
+	fs := flag.NewFlagSet("specto", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	profile := fs.Bool("profile", false, "print first-paint duration on exit")
+	showVersion := fs.Bool("version", false, "print version")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *showVersion {
+		fmt.Println(version)
+		return nil
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unknown command %q", fs.Arg(0))
+	}
+
 	db, err := store.OpenDefault()
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 
-	if len(args) > 0 && args[0] == "repo" {
-		return runRepo(context.Background(), db, args[1:])
+	cfg := config.Load(os.Stderr)
+	opts := ui.Options{Config: cfg}
+	var firstPaint time.Duration
+	if *profile {
+		start := time.Now()
+		var once sync.Once
+		opts.ProfileStart = start
+		opts.FirstPaint = func(d time.Duration) {
+			once.Do(func() { firstPaint = d })
+		}
+		defer func() {
+			fmt.Fprintf(os.Stderr, "first paint: %dms\n", firstPaint.Milliseconds())
+		}()
 	}
-	if len(args) > 0 {
-		return fmt.Errorf("unknown command %q", args[0])
-	}
-
-	opts := ui.Options{}
 	repos, repoErr := db.ListRepos(context.Background())
 	if repoErr == nil {
 		ctx, cancel := context.WithCancel(context.Background())

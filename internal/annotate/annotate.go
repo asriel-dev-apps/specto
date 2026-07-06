@@ -81,6 +81,16 @@ func NewClaude(db *store.DB, opts ...option.RequestOption) *Claude {
 	if model == "" {
 		model = DefaultModel
 	}
+	return NewClaudeWithModel(db, model, opts...)
+}
+
+func NewClaudeWithModel(db *store.DB, model string, opts ...option.RequestOption) *Claude {
+	if env := os.Getenv("SPECTO_ANNOTATE_MODEL"); env != "" {
+		model = env
+	}
+	if model == "" {
+		model = DefaultModel
+	}
 	return &Claude{
 		db:     db,
 		client: anthropic.NewClient(opts...),

@@ -11,14 +11,15 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 
 	"github.com/asriel-dev-apps/specto/internal/actions"
 	"github.com/asriel-dev-apps/specto/internal/annotate"
+	"github.com/asriel-dev-apps/specto/internal/config"
 	"github.com/asriel-dev-apps/specto/internal/diffview"
 	"github.com/asriel-dev-apps/specto/internal/inventory"
 	"github.com/asriel-dev-apps/specto/internal/priority"
 	"github.com/asriel-dev-apps/specto/internal/store"
+	"github.com/asriel-dev-apps/specto/internal/ui/styles"
 	"github.com/asriel-dev-apps/specto/internal/watch"
 )
 
@@ -80,6 +81,11 @@ type Model struct {
 	pendingAnnotation store.ReviewItem
 	pollInterval      time.Duration
 	watchEvents       <-chan watch.Msg
+	keys              config.Keymap
+	theme             styles.Theme
+	sideBySide        bool
+	profileStart      time.Time
+	firstPaint        func(time.Duration)
 }
 
 type queueMsg struct {
@@ -118,13 +124,10 @@ type Options struct {
 	PollInterval time.Duration
 	WatchEvents  <-chan watch.Msg
 	Annotator    Annotator
+	Config       config.Config
+	ProfileStart time.Time
+	FirstPaint   func(time.Duration)
 }
-
-var (
-	headerStyle   = lipgloss.NewStyle().Bold(true)
-	selectedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("10"))
-	statusStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
-)
 
 func New(db *store.DB, inv Inventory, git Git, gh GitHub) Model {
 	return NewWithOptions(db, inv, git, gh, Options{})
@@ -142,9 +145,13 @@ func NewWithOptions(db *store.DB, inv Inventory, git Git, gh GitHub, opts Option
 	if opts.PollInterval == 0 {
 		opts.PollInterval = 60 * time.Second
 	}
+	cfg := opts.Config
+	if cfg.Theme == "" {
+		cfg = config.Defaults()
+	}
 	ann := opts.Annotator
 	if ann == nil {
-		ann = annotate.NewClaude(db)
+		ann = annotate.NewClaudeWithModel(db, cfg.AnnotateModel)
 	}
 	return Model{
 		db:           db,
@@ -160,6 +167,10 @@ func NewWithOptions(db *store.DB, inv Inventory, git Git, gh GitHub, opts Option
 		input:        input,
 		pollInterval: opts.PollInterval,
 		watchEvents:  opts.WatchEvents,
+		keys:         cfg.Keys,
+		theme:        styles.ByName(cfg.Theme),
+		profileStart: opts.ProfileStart,
+		firstPaint:   opts.FirstPaint,
 	}
 }
 
@@ -306,6 +317,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) View() tea.View {
+	if m.firstPaint != nil && !m.profileStart.IsZero() {
+		m.firstPaint(time.Since(m.profileStart))
+	}
 	if m.screen == "review" {
 		return tea.NewView(m.reviewView())
 	}
@@ -320,7 +334,7 @@ func (m Model) Queue() []store.ReviewItem {
 
 func (m Model) updateQueue(key string) (tea.Model, tea.Cmd) {
 	switch key {
-	case "q", "ctrl+c":
+	case m.keys.Quit, "ctrl+c":
 		return m, tea.Quit
 	case "j", "down":
 		if m.selected < len(m.queue)-1 {
@@ -330,7 +344,7 @@ func (m Model) updateQueue(key string) (tea.Model, tea.Cmd) {
 		if m.selected > 0 {
 			m.selected--
 		}
-	case "s":
+	case m.keys.Snooze:
 		if len(m.queue) > 0 && m.selected < len(m.queue) {
 			if err := m.db.ToggleSnooze(context.Background(), m.queue[m.selected].ID, time.Now().Unix()); err != nil {
 				m.status = err.Error()
@@ -343,15 +357,15 @@ func (m Model) updateQueue(key string) (tea.Model, tea.Cmd) {
 			}
 			m.queue = items
 		}
-	case "r":
+	case m.keys.Refresh:
 		m.status = "refreshing"
 		return m, m.refreshCmd()
-	case "a":
+	case m.keys.Annotate:
 		if len(m.queue) == 0 || m.selected >= len(m.queue) {
 			return m, nil
 		}
 		return m.startAnnotation(m.queue[m.selected], false)
-	case "enter":
+	case m.keys.Open:
 		if len(m.queue) == 0 || m.selected >= len(m.queue) {
 			return m, nil
 		}
@@ -399,9 +413,9 @@ func (m Model) updateReview(key string) (tea.Model, tea.Cmd) {
 		}
 	}
 	switch key {
-	case "q", "esc":
+	case m.keys.Quit, "esc":
 		m.screen = "queue"
-	case "c":
+	case m.keys.Comment:
 		h, ok := m.doc.HunkAt(m.hunkIndex)
 		if !ok {
 			m.status = "no hunk"
@@ -414,27 +428,27 @@ func (m Model) updateReview(key string) (tea.Model, tea.Cmd) {
 		if m.commentPanel {
 			return m, m.loadCommentsCmd()
 		}
-	case "R":
+	case m.keys.Review:
 		if m.current.Kind != "pr" {
 			m.status = "PR項目のみ"
 			return m, nil
 		}
 		m.status = "review: a approve / r request-changes / c comment"
 		m.inputMode = "review_menu"
-	case "M":
+	case m.keys.Merge:
 		if m.current.Kind != "pr" {
 			m.status = "PR項目のみ"
 			return m, nil
 		}
 		m.confirmMerge = true
 		m.status = fmt.Sprintf("merge PR #%s? y/n", m.current.Ref)
-	case "F":
+	case m.keys.Feedback:
 		if m.current.Kind != "worktree" {
 			m.status = "worktree項目のみ"
 			return m, nil
 		}
 		return m, m.feedbackCmd(m.current)
-	case "a":
+	case m.keys.Annotate:
 		if m.annotation != nil {
 			m.annotationPanel = !m.annotationPanel
 			m.updateViewport()
@@ -449,6 +463,9 @@ func (m Model) updateReview(key string) (tea.Model, tea.Cmd) {
 		m.moveFile(1)
 	case "K":
 		m.moveFile(-1)
+	case m.keys.SideBySide:
+		m.sideBySide = !m.sideBySide
+		m.updateViewport()
 	case "g":
 		m.viewport.GotoTop()
 	case "G":
@@ -739,27 +756,31 @@ func (m Model) repoFor(id int64) (store.Repo, error) {
 }
 
 func (m *Model) moveHunk(delta int) {
-	lines := m.doc.HunkLines()
+	lines := m.doc.HunkLinesForMode(m.collapsed, m.sideBySide)
 	if len(lines) == 0 {
 		return
 	}
 	m.hunkIndex = clamp(m.hunkIndex+delta, 0, len(lines)-1)
 	m.viewport.SetYOffset(lines[m.hunkIndex])
-	for i, f := range m.doc.Files {
-		if lines[m.hunkIndex] >= f.StartLine && lines[m.hunkIndex] < f.EndLine {
-			m.fileIndex = i
-			break
-		}
+	if h, ok := m.doc.HunkAt(m.hunkIndex); ok {
+		m.fileIndex = h.FileIndex
 	}
 }
 
 func (m *Model) moveFile(delta int) {
-	lines := m.doc.FileLines()
+	lines := m.doc.FileLinesForMode(m.collapsed, m.sideBySide)
 	if len(lines) == 0 {
 		return
 	}
 	m.fileIndex = clamp(m.fileIndex+delta, 0, len(lines)-1)
 	m.viewport.SetYOffset(lines[m.fileIndex])
+	if m.fileIndex < len(m.doc.Files) && len(m.doc.Files[m.fileIndex].Hunks) > 0 {
+		var idx int
+		for i := 0; i < m.fileIndex; i++ {
+			idx += len(m.doc.Files[i].Hunks)
+		}
+		m.hunkIndex = idx
+	}
 }
 
 func (m *Model) updateViewport() {
@@ -767,15 +788,30 @@ func (m *Model) updateViewport() {
 		return
 	}
 	if m.annotation != nil {
-		m.viewport.SetContentLines(m.doc.RenderWithRisks(m.collapsed, toDiffRisks(m.annotation.Risks)))
+		risks := toDiffRisks(m.annotation.Risks)
+		if m.sideBySide {
+			m.viewport.SetContentLines(m.doc.RenderSideBySide(m.collapsed, risks, m.theme, m.viewport.Width()))
+		} else {
+			m.viewport.SetContentLines(m.doc.RenderStyled(m.collapsed, risks, m.theme))
+		}
+		if lines := m.doc.HunkLinesForMode(m.collapsed, m.sideBySide); m.hunkIndex >= 0 && m.hunkIndex < len(lines) {
+			m.viewport.SetYOffset(lines[m.hunkIndex])
+		}
 		return
 	}
-	m.viewport.SetContentLines(m.doc.Render(m.collapsed))
+	if m.sideBySide {
+		m.viewport.SetContentLines(m.doc.RenderSideBySide(m.collapsed, nil, m.theme, m.viewport.Width()))
+	} else {
+		m.viewport.SetContentLines(m.doc.RenderStyled(m.collapsed, nil, m.theme))
+	}
+	if lines := m.doc.HunkLinesForMode(m.collapsed, m.sideBySide); m.hunkIndex >= 0 && m.hunkIndex < len(lines) {
+		m.viewport.SetYOffset(lines[m.hunkIndex])
+	}
 }
 
 func (m Model) queueView() string {
 	var b strings.Builder
-	b.WriteString(headerStyle.Render("kind repo title +/- ci score risk age agent") + "\n")
+	b.WriteString(m.theme.Header.Render("kind repo title +/- ci score risk age agent") + "\n")
 	for i, item := range m.queue {
 		comment := ""
 		if item.DraftCount > 0 {
@@ -789,16 +825,16 @@ func (m Model) queueView() string {
 			item.Kind, item.RepoName, truncate(item.Title, 34), item.SizeAdded, item.SizeDeleted,
 			blank(item.CIState), item.PriorityScore, risk, age(item.UpdatedAt), blank(item.Agent), comment)
 		if item.SnoozedAt != nil {
-			line = statusStyle.Render(line)
+			line = m.theme.Status.Render(line)
 		}
 		if i == m.selected {
-			line = selectedStyle.Render("> " + line)
+			line = m.theme.Selected.Render("> " + line)
 		} else {
 			line = "  " + line
 		}
 		b.WriteString(line + "\n")
 	}
-	b.WriteString(statusStyle.Render(m.status))
+	b.WriteString(m.theme.Status.Render(m.status))
 	return b.String()
 }
 
@@ -807,7 +843,7 @@ func (m Model) reviewView() string {
 	b.WriteString(m.viewport.View())
 	if m.commentPanel {
 		b.WriteString("\n")
-		b.WriteString(headerStyle.Render("draft comments"))
+		b.WriteString(m.theme.Header.Render("draft comments"))
 		for i, c := range m.comments {
 			prefix := "  "
 			if i == m.commentIndex {
@@ -819,7 +855,7 @@ func (m Model) reviewView() string {
 	}
 	if m.annotationPanel && m.annotation != nil {
 		b.WriteString("\n")
-		b.WriteString(annotationView(m.annotation, max(20, m.width-4)))
+		b.WriteString(annotationView(m.annotation, max(20, m.width-4), m.theme))
 	}
 	if m.inputMode == "comment" || m.inputMode == "review_body" {
 		b.WriteString("\n")
@@ -833,13 +869,13 @@ func (m Model) reviewView() string {
 	if m.confirmAnnotate {
 		help = "  y send / n cancel"
 	}
-	b.WriteString(statusStyle.Render(m.status + help))
+	b.WriteString(m.theme.Status.Render(m.status + help))
 	return b.String()
 }
 
-func annotationView(ann *annotate.Annotation, width int) string {
+func annotationView(ann *annotate.Annotation, width int, theme styles.Theme) string {
 	var b strings.Builder
-	b.WriteString(headerStyle.Render("annotation"))
+	b.WriteString(theme.Header.Render("annotation"))
 	b.WriteString("\nintent: ")
 	b.WriteString(truncate(strings.ReplaceAll(ann.IntentSummary, "\n", " / "), width))
 	if len(ann.Risks) > 0 {

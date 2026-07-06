@@ -33,6 +33,10 @@ type diffGit struct{}
 
 func (diffGit) Diff(context.Context, string, string) (string, error) { return uiDiff, nil }
 
+type diffGitText string
+
+func (d diffGitText) Diff(context.Context, string, string) (string, error) { return string(d), nil }
+
 type diffGH struct{}
 
 func (diffGH) PullRequestDiff(context.Context, string, string, int) (string, error) {
@@ -295,6 +299,45 @@ func TestAnnotationPanelAndGutterMarkerAfterFetch(t *testing.T) {
 	}
 }
 
+func TestSideBySideTogglePreservesCurrentHunk(t *testing.T) {
+	diff := `diff --git a/a.txt b/a.txt
+index 1111111..2222222 100644
+--- a/a.txt
++++ b/a.txt
+@@ -1 +1 @@
+-old
++new
+@@ -10 +10 @@
+-before
++after
+	`
+	m := openReview(t, uiFixtureWithGit(t, diffGitText(diff)))
+	model, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 4})
+	m = model.(Model)
+	model, _ = m.Update(key("j"))
+	m = model.(Model)
+	if m.hunkIndex != 1 {
+		t.Fatalf("hunkIndex=%d, want 1", m.hunkIndex)
+	}
+	model, _ = m.Update(key("v"))
+	m = model.(Model)
+	if !m.sideBySide {
+		t.Fatal("side-by-side did not enable")
+	}
+	if m.hunkIndex != 1 {
+		t.Fatalf("hunkIndex after toggle=%d, want 1", m.hunkIndex)
+	}
+	lines := m.doc.HunkLinesForMode(m.collapsed, true)
+	if got := m.viewport.YOffset(); got != lines[1] {
+		t.Fatalf("offset=%d, want hunk offset %d", got, lines[1])
+	}
+	model, _ = m.Update(key("v"))
+	m = model.(Model)
+	if m.sideBySide {
+		t.Fatal("side-by-side did not disable")
+	}
+}
+
 func uiFixture(t *testing.T) Model {
 	t.Helper()
 	db, err := store.Open(":memory:")
@@ -333,6 +376,24 @@ func uiFixtureWithAnnotator(t *testing.T, ann Annotator) Model {
 		t.Fatal(err)
 	}
 	return NewWithOptions(db, noRefresh{}, diffGit{}, diffGH{}, Options{Annotator: ann})
+}
+
+func uiFixtureWithGit(t *testing.T, git Git) Model {
+	t.Helper()
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, err := db.UpsertRepo(context.Background(), "/tmp/repo", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.UpsertReviewItem(context.Background(), store.ReviewItem{
+		RepoID: repo.ID, Kind: "worktree", Ref: "one", Title: "one", DiffHash: "hash", UpdatedAt: time.Now().Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return New(db, noRefresh{}, git, diffGH{})
 }
 
 func prFixture(t *testing.T, gh GitHub) Model {
