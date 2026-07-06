@@ -150,6 +150,64 @@ func (r Runner) Refresh(ctx context.Context) (Result, error) {
 	return result, nil
 }
 
+func (r Runner) RefreshPullRequests(ctx context.Context) (Result, error) {
+	repos, err := r.db.ListRepos(ctx)
+	if err != nil {
+		return Result{}, err
+	}
+	var result Result
+	for _, repo := range repos {
+		if repo.GitHubOwner == nil || repo.GitHubName == nil {
+			if err := r.db.DeleteMissingReviewItems(ctx, repo.ID, "pr", nil); err != nil {
+				result.Errors = append(result.Errors, err)
+			}
+			continue
+		}
+		prs, err := r.gh.OpenPullRequests(ctx, *repo.GitHubOwner, *repo.GitHubName)
+		if err != nil {
+			result.Errors = append(result.Errors, fmt.Errorf("%s GitHub: %w", repo.Path, err))
+			continue
+		}
+		refs := make([]string, 0, len(prs))
+		for _, pr := range prs {
+			ref := strconv.Itoa(pr.Number)
+			refs = append(refs, ref)
+			title := fmt.Sprintf("#%d %s", pr.Number, pr.Title)
+			if pr.IsDraft {
+				title = "draft " + title
+			}
+			item := store.ReviewItem{
+				RepoID:      repo.ID,
+				Kind:        "pr",
+				Ref:         ref,
+				Title:       title,
+				DiffHash:    pr.HeadRefOID,
+				SizeAdded:   pr.Additions,
+				SizeDeleted: pr.Deletions,
+				CIState:     pr.CIState,
+				ReviewState: pr.ReviewState,
+				UpdatedAt:   pr.UpdatedAt,
+			}
+			if item.UpdatedAt == 0 {
+				item.UpdatedAt = time.Now().Unix()
+			}
+			if _, err := r.db.UpsertReviewItem(ctx, item); err != nil {
+				result.Errors = append(result.Errors, err)
+				continue
+			}
+		}
+		if err := r.db.DeleteMissingReviewItems(ctx, repo.ID, "pr", refs); err != nil {
+			result.Errors = append(result.Errors, err)
+		}
+	}
+	queue, err := r.db.Queue(ctx)
+	if err != nil {
+		return result, err
+	}
+	result.Items = queue
+	return result, nil
+}
+
 func (r Result) Status() string {
 	if len(r.Errors) == 0 {
 		return "inventory updated"

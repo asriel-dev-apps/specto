@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/asriel-dev-apps/specto/internal/inventory"
 	"github.com/asriel-dev-apps/specto/internal/store"
 	"github.com/asriel-dev-apps/specto/internal/ui"
+	"github.com/asriel-dev-apps/specto/internal/watch"
 )
 
 func main() {
@@ -38,7 +40,18 @@ func run(args []string) error {
 		return fmt.Errorf("unknown command %q", args[0])
 	}
 
-	app := ui.New(db, inventory.New(db, gitx.Client{}, ghx.New()), gitx.Client{}, ghx.New())
+	opts := ui.Options{}
+	repos, repoErr := db.ListRepos(context.Background())
+	if repoErr == nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		watcher, err := watch.New(repos, 500*time.Millisecond)
+		if err == nil {
+			go watcher.Run(ctx)
+			opts.WatchEvents = watcher.Events()
+		}
+	}
+	app := ui.NewWithOptions(db, inventory.New(db, gitx.Client{}, ghx.New()), gitx.Client{}, ghx.New(), opts)
 	_, err = tea.NewProgram(app).Run()
 	return err
 }

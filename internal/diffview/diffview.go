@@ -30,6 +30,8 @@ type Hunk struct {
 	StartLine int
 	Added     int
 	Deleted   int
+	File      string
+	NewLine   int
 }
 
 type Stats struct {
@@ -67,7 +69,7 @@ func Parse(diff string) (Document, Stats, error) {
 		}
 		for hunkIndex, frag := range f.TextFragments {
 			stats.Hunks++
-			h := Hunk{FileIndex: fileIndex, Index: hunkIndex, StartLine: len(doc.Lines), Added: int(frag.LinesAdded), Deleted: int(frag.LinesDeleted)}
+			h := Hunk{FileIndex: fileIndex, Index: hunkIndex, StartLine: len(doc.Lines), Added: int(frag.LinesAdded), Deleted: int(frag.LinesDeleted), File: name, NewLine: int(frag.NewPosition)}
 			df.Hunks = append(df.Hunks, h)
 			doc.Lines = append(doc.Lines, hunkStyle.Render(strings.TrimRight(frag.Header(), "\n")))
 			for _, line := range frag.Lines {
@@ -88,6 +90,19 @@ func Parse(diff string) (Document, Stats, error) {
 		doc.Files = append(doc.Files, df)
 	}
 	return doc, stats, nil
+}
+
+func (d Document) HunkAt(index int) (Hunk, bool) {
+	var n int
+	for _, f := range d.Files {
+		for _, h := range f.Hunks {
+			if n == index {
+				return h, true
+			}
+			n++
+		}
+	}
+	return Hunk{}, false
 }
 
 func (d Document) Render(collapsed map[int]bool) []string {

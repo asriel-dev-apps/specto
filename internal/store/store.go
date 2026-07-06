@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -34,10 +35,22 @@ type ReviewItem struct {
 	ReviewState   string
 	PriorityScore float64
 	UpdatedAt     int64
+	SnoozedAt     *int64
+	CommentCount  int
+	DraftCount    int
 }
 
 type DB struct {
 	sql *sql.DB
+}
+
+type Comment struct {
+	ID     int64
+	ItemID int64
+	File   string
+	Line   int
+	Body   string
+	State  string
 }
 
 func DefaultPath() (string, error) {
@@ -83,7 +96,11 @@ func (db *DB) Close() error {
 }
 
 func (db *DB) Init(ctx context.Context) error {
-	_, err := db.sql.ExecContext(ctx, `
+	hasReviewItems, err := db.tableExists(ctx, "review_items")
+	if err != nil {
+		return err
+	}
+	_, err = db.sql.ExecContext(ctx, `
 CREATE TABLE IF NOT EXISTS repos (
   id INTEGER PRIMARY KEY,
   path TEXT UNIQUE NOT NULL,
@@ -102,6 +119,7 @@ CREATE TABLE IF NOT EXISTS review_items (
   ci_state TEXT, review_state TEXT,
   priority_score REAL,
   updated_at INTEGER NOT NULL,
+  snoozed_at INTEGER,
   UNIQUE(repo_id, kind, ref)
 );
 
@@ -121,7 +139,14 @@ CREATE TABLE IF NOT EXISTS comments (
   state TEXT NOT NULL
 );
 `)
-	return err
+	if err != nil {
+		return err
+	}
+	if !hasReviewItems {
+		_, err = db.sql.ExecContext(ctx, `PRAGMA user_version = 2`)
+		return err
+	}
+	return db.migrate(ctx)
 }
 
 func (db *DB) UpsertRepo(ctx context.Context, path string, owner, name *string) (Repo, error) {
@@ -173,6 +198,9 @@ func (db *DB) RemoveRepo(ctx context.Context, path string) error {
 		}
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM comments WHERE item_id IN (SELECT id FROM review_items WHERE repo_id = ?)`, id); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM review_items WHERE repo_id = ?`, id); err != nil {
 		return err
 	}
@@ -184,8 +212,8 @@ func (db *DB) RemoveRepo(ctx context.Context, path string) error {
 
 func (db *DB) UpsertReviewItem(ctx context.Context, item ReviewItem) (int64, error) {
 	_, err := db.sql.ExecContext(ctx, `
-INSERT INTO review_items(repo_id, kind, ref, title, diff_hash, size_added, size_deleted, agent, ci_state, review_state, priority_score, updated_at)
-VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO review_items(repo_id, kind, ref, title, diff_hash, size_added, size_deleted, agent, ci_state, review_state, priority_score, updated_at, snoozed_at)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(repo_id, kind, ref) DO UPDATE SET
   title=excluded.title,
   diff_hash=excluded.diff_hash,
@@ -195,8 +223,12 @@ ON CONFLICT(repo_id, kind, ref) DO UPDATE SET
   ci_state=excluded.ci_state,
   review_state=excluded.review_state,
   priority_score=excluded.priority_score,
-  updated_at=excluded.updated_at
-`, item.RepoID, item.Kind, item.Ref, item.Title, item.DiffHash, item.SizeAdded, item.SizeDeleted, nullString(item.Agent), nullString(item.CIState), nullString(item.ReviewState), item.PriorityScore, item.UpdatedAt)
+  updated_at=excluded.updated_at,
+  snoozed_at=CASE
+    WHEN COALESCE(review_items.diff_hash, '') <> COALESCE(excluded.diff_hash, '') THEN NULL
+    ELSE review_items.snoozed_at
+  END
+`, item.RepoID, item.Kind, item.Ref, item.Title, item.DiffHash, item.SizeAdded, item.SizeDeleted, nullString(item.Agent), nullString(item.CIState), nullString(item.ReviewState), item.PriorityScore, item.UpdatedAt, item.SnoozedAt)
 	if err != nil {
 		return 0, err
 	}
@@ -209,10 +241,13 @@ func (db *DB) Queue(ctx context.Context) ([]ReviewItem, error) {
 	rows, err := db.sql.QueryContext(ctx, `
 SELECT ri.id, ri.repo_id, r.path, ri.kind, ri.ref, COALESCE(ri.title, ''), COALESCE(ri.diff_hash, ''),
        COALESCE(ri.size_added, 0), COALESCE(ri.size_deleted, 0), COALESCE(ri.agent, ''),
-       COALESCE(ri.ci_state, ''), COALESCE(ri.review_state, ''), COALESCE(ri.priority_score, 0), ri.updated_at
+       COALESCE(ri.ci_state, ''), COALESCE(ri.review_state, ''), COALESCE(ri.priority_score, 0), ri.updated_at,
+       ri.snoozed_at, COUNT(c.id), SUM(CASE WHEN c.state = 'draft' THEN 1 ELSE 0 END)
 FROM review_items ri
 JOIN repos r ON r.id = ri.repo_id
-ORDER BY ri.updated_at DESC, ri.id DESC
+LEFT JOIN comments c ON c.item_id = ri.id
+GROUP BY ri.id
+ORDER BY (ri.snoozed_at IS NOT NULL) ASC, ri.updated_at DESC, ri.id DESC
 `)
 	if err != nil {
 		return nil, err
@@ -222,9 +257,16 @@ ORDER BY ri.updated_at DESC, ri.id DESC
 	var items []ReviewItem
 	for rows.Next() {
 		var it ReviewItem
-		if err := rows.Scan(&it.ID, &it.RepoID, &it.RepoPath, &it.Kind, &it.Ref, &it.Title, &it.DiffHash, &it.SizeAdded, &it.SizeDeleted, &it.Agent, &it.CIState, &it.ReviewState, &it.PriorityScore, &it.UpdatedAt); err != nil {
+		var snoozed sql.NullInt64
+		var commentCount, draftCount sql.NullInt64
+		if err := rows.Scan(&it.ID, &it.RepoID, &it.RepoPath, &it.Kind, &it.Ref, &it.Title, &it.DiffHash, &it.SizeAdded, &it.SizeDeleted, &it.Agent, &it.CIState, &it.ReviewState, &it.PriorityScore, &it.UpdatedAt, &snoozed, &commentCount, &draftCount); err != nil {
 			return nil, err
 		}
+		if snoozed.Valid {
+			it.SnoozedAt = &snoozed.Int64
+		}
+		it.CommentCount = int(commentCount.Int64)
+		it.DraftCount = int(draftCount.Int64)
 		it.RepoName = filepath.Base(it.RepoPath)
 		items = append(items, it)
 	}
@@ -233,8 +275,18 @@ ORDER BY ri.updated_at DESC, ri.id DESC
 
 func (db *DB) DeleteMissingReviewItems(ctx context.Context, repoID int64, kind string, refs []string) error {
 	if len(refs) == 0 {
-		_, err := db.sql.ExecContext(ctx, `DELETE FROM review_items WHERE repo_id = ? AND kind = ?`, repoID, kind)
-		return err
+		tx, err := db.sql.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, `DELETE FROM comments WHERE item_id IN (SELECT id FROM review_items WHERE repo_id = ? AND kind = ?)`, repoID, kind); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM review_items WHERE repo_id = ? AND kind = ?`, repoID, kind); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
 	tx, err := db.sql.BeginTx(ctx, nil)
 	if err != nil {
@@ -265,6 +317,9 @@ func (db *DB) DeleteMissingReviewItems(ctx context.Context, repoID int64, kind s
 		return err
 	}
 	for _, ref := range stale {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM comments WHERE item_id IN (SELECT id FROM review_items WHERE repo_id = ? AND kind = ? AND ref = ?)`, repoID, kind, ref); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM review_items WHERE repo_id = ? AND kind = ? AND ref = ?`, repoID, kind, ref); err != nil {
 			return err
 		}
@@ -272,10 +327,130 @@ func (db *DB) DeleteMissingReviewItems(ctx context.Context, repoID int64, kind s
 	return tx.Commit()
 }
 
+func (db *DB) ToggleSnooze(ctx context.Context, itemID int64, now int64) error {
+	_, err := db.sql.ExecContext(ctx, `
+UPDATE review_items
+SET snoozed_at = CASE WHEN snoozed_at IS NULL THEN ? ELSE NULL END
+WHERE id = ?
+`, now, itemID)
+	return err
+}
+
+func (db *DB) UpdateReviewState(ctx context.Context, itemID int64, state string) error {
+	_, err := db.sql.ExecContext(ctx, `UPDATE review_items SET review_state = ? WHERE id = ?`, state, itemID)
+	return err
+}
+
+func (db *DB) CreateComment(ctx context.Context, itemID int64, file string, line int, body string) (int64, error) {
+	res, err := db.sql.ExecContext(ctx, `
+INSERT INTO comments(item_id, file, line, body, state) VALUES(?, ?, ?, ?, 'draft')
+`, itemID, file, line, body)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (db *DB) DeleteComment(ctx context.Context, id int64) error {
+	_, err := db.sql.ExecContext(ctx, `DELETE FROM comments WHERE id = ? AND state = 'draft'`, id)
+	return err
+}
+
+func (db *DB) ListComments(ctx context.Context, itemID int64, state string) ([]Comment, error) {
+	var rows *sql.Rows
+	var err error
+	if state == "" {
+		rows, err = db.sql.QueryContext(ctx, `SELECT id, item_id, COALESCE(file, ''), COALESCE(line, 0), body, state FROM comments WHERE item_id = ? ORDER BY file, line, id`, itemID)
+	} else {
+		rows, err = db.sql.QueryContext(ctx, `SELECT id, item_id, COALESCE(file, ''), COALESCE(line, 0), body, state FROM comments WHERE item_id = ? AND state = ? ORDER BY file, line, id`, itemID, state)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var comments []Comment
+	for rows.Next() {
+		var c Comment
+		if err := rows.Scan(&c.ID, &c.ItemID, &c.File, &c.Line, &c.Body, &c.State); err != nil {
+			return nil, err
+		}
+		comments = append(comments, c)
+	}
+	return comments, rows.Err()
+}
+
+func (db *DB) UpdateCommentState(ctx context.Context, itemID int64, from, to string) error {
+	_, err := db.sql.ExecContext(ctx, `UPDATE comments SET state = ? WHERE item_id = ? AND state = ?`, to, itemID, from)
+	return err
+}
+
 func (db *DB) CountReviewItems(ctx context.Context) (int, error) {
 	var n int
 	err := db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM review_items`).Scan(&n)
 	return n, err
+}
+
+func (db *DB) UserVersion(ctx context.Context) (int, error) {
+	var v int
+	err := db.sql.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&v)
+	return v, err
+}
+
+func (db *DB) HasColumn(ctx context.Context, table, column string) (bool, error) {
+	rows, err := db.sql.QueryContext(ctx, `PRAGMA table_info(`+quoteIdent(table)+`)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notNull int
+		var dflt any
+		var pk int
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func (db *DB) tableExists(ctx context.Context, table string) (bool, error) {
+	var n int
+	err := db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&n)
+	return n > 0, err
+}
+
+func (db *DB) migrate(ctx context.Context) error {
+	v, err := db.UserVersion(ctx)
+	if err != nil {
+		return err
+	}
+	if v == 0 {
+		v = 1
+	}
+	if v < 2 {
+		ok, err := db.HasColumn(ctx, "review_items", "snoozed_at")
+		if err != nil {
+			return err
+		}
+		if !ok {
+			if _, err := db.sql.ExecContext(ctx, `ALTER TABLE review_items ADD COLUMN snoozed_at INTEGER`); err != nil {
+				return err
+			}
+		}
+		if _, err := db.sql.ExecContext(ctx, `PRAGMA user_version = 2`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func quoteIdent(s string) string {
+	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 }
 
 func nullString(s string) any {

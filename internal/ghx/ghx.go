@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/asriel-dev-apps/specto/internal/actions"
 	"github.com/cli/go-gh/v2/pkg/api"
 )
 
@@ -142,7 +143,60 @@ func (c Client) PullRequestDiff(ctx context.Context, owner, name string, number 
 	if err != nil {
 		return "", err
 	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", actions.DecodeErrorMessage(resp, body)
+	}
 	return string(body), nil
+}
+
+func (c Client) SubmitReview(ctx context.Context, owner, name string, number int, req actions.ReviewRequest) error {
+	c, err := c.ensure()
+	if err != nil {
+		return err
+	}
+	body, err := actions.EncodeJSON(req)
+	if err != nil {
+		return err
+	}
+	path := fmt.Sprintf("repos/%s/%s/pulls/%d/reviews", owner, name, number)
+	resp, err := c.rest.RequestWithContext(ctx, http.MethodPost, path, body)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return actions.DecodeErrorMessage(resp, respBody)
+	}
+	return nil
+}
+
+func (c Client) MergePullRequest(ctx context.Context, owner, name string, number int) error {
+	c, err := c.ensure()
+	if err != nil {
+		return err
+	}
+	body, err := actions.EncodeJSON(map[string]string{"merge_method": "merge"})
+	if err != nil {
+		return err
+	}
+	path := fmt.Sprintf("repos/%s/%s/pulls/%d/merge", owner, name, number)
+	resp, err := c.rest.RequestWithContext(ctx, http.MethodPut, path, body)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return actions.DecodeErrorMessage(resp, respBody)
+	}
+	return nil
 }
 
 func RefNumber(ref string) (int, error) {

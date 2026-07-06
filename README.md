@@ -8,7 +8,7 @@
 
 ## ステータス
 
-M1（TUIコア: inventory + Queue / Review ビュー、読み取り専用）実装済み。M2（アクション一式）は未着手。
+M1（TUIコア: inventory + Queue / Review ビュー、読み取り専用）と M2（コメント・レビュー投稿・マージ・feedback・snooze・watch/poll）実装済み。
 
 - [docs/product-spec.md](docs/product-spec.md) — プロダクト仕様
 - [docs/system-design.md](docs/system-design.md) — システム設計・マイルストーン
@@ -23,6 +23,8 @@ internal/gitx/      git CLI ラッパ（worktree 列挙・diff）
 internal/ghx/       GitHub（go-gh 経由の PR 一覧・diff 取得）
 internal/inventory/ worktree + PR → 統合キュー
 internal/diffview/  diff パース・レンダリング（go-gitdiff + chroma）
+internal/actions/   review submit / merge / feedback writer
+internal/watch/     fsnotify worktree watcher
 internal/ui/        bubbletea v2（Queue / Review ビュー）
 ```
 
@@ -44,3 +46,17 @@ go build -o specto ./cmd/specto
 ```
 
 GitHub PR をキューに出すには `gh auth login` 済みであること（認証は gh CLI を再利用）。オフラインでも worktree 側は全機能動作する。
+
+M2 action checks:
+
+```sh
+# Review view
+c       # draft comment input; Enter saves, Esc cancels
+C       # draft comment panel; j/k select, x deletes
+R       # PR item: approve / request-changes / comment review submit
+M       # PR item: merge confirmation, y executes, n cancels
+F       # worktree item: write .specto/feedback.md
+s       # Queue: persistent snooze toggle
+```
+
+実PR確認: PR項目を開いて `c` でコメントを作成し、`R` で approve / request-changes / comment を送ると GitHub 上にレビューが作成される。`M` → `y` で `merge_method=merge` のマージを実行する。
