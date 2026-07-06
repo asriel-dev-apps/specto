@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -38,6 +39,8 @@ type ReviewItem struct {
 	SnoozedAt     *int64
 	CommentCount  int
 	DraftCount    int
+	RiskSeverity  string
+	RiskCount     int
 }
 
 type DB struct {
@@ -51,6 +54,29 @@ type Comment struct {
 	Line   int
 	Body   string
 	State  string
+}
+
+var ErrNotFound = sql.ErrNoRows
+
+type Risk struct {
+	File      string `json:"file"`
+	LineStart int    `json:"line_start"`
+	LineEnd   int    `json:"line_end"`
+	Severity  string `json:"severity"`
+	Reason    string `json:"reason"`
+}
+
+type TestImpact struct {
+	Affected        []string `json:"affected"`
+	MissingCoverage []string `json:"missing_coverage"`
+}
+
+type Annotation struct {
+	Risks         []Risk
+	IntentSummary string
+	TestImpact    TestImpact
+	Model         string
+	CreatedAt     int64
 }
 
 func DefaultPath() (string, error) {
@@ -138,12 +164,17 @@ CREATE TABLE IF NOT EXISTS comments (
   body TEXT NOT NULL,
   state TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 `)
 	if err != nil {
 		return err
 	}
 	if !hasReviewItems {
-		_, err = db.sql.ExecContext(ctx, `PRAGMA user_version = 2`)
+		_, err = db.sql.ExecContext(ctx, `PRAGMA user_version = 3`)
 		return err
 	}
 	return db.migrate(ctx)
@@ -242,12 +273,14 @@ func (db *DB) Queue(ctx context.Context) ([]ReviewItem, error) {
 SELECT ri.id, ri.repo_id, r.path, ri.kind, ri.ref, COALESCE(ri.title, ''), COALESCE(ri.diff_hash, ''),
        COALESCE(ri.size_added, 0), COALESCE(ri.size_deleted, 0), COALESCE(ri.agent, ''),
        COALESCE(ri.ci_state, ''), COALESCE(ri.review_state, ''), COALESCE(ri.priority_score, 0), ri.updated_at,
-       ri.snoozed_at, COUNT(c.id), SUM(CASE WHEN c.state = 'draft' THEN 1 ELSE 0 END)
+       ri.snoozed_at, COUNT(c.id), SUM(CASE WHEN c.state = 'draft' THEN 1 ELSE 0 END),
+       COALESCE(a.risks_json, '')
 FROM review_items ri
 JOIN repos r ON r.id = ri.repo_id
 LEFT JOIN comments c ON c.item_id = ri.id
+LEFT JOIN annotations a ON a.diff_hash = ri.diff_hash
 GROUP BY ri.id
-ORDER BY (ri.snoozed_at IS NOT NULL) ASC, ri.updated_at DESC, ri.id DESC
+ORDER BY (ri.snoozed_at IS NOT NULL) ASC, COALESCE(ri.priority_score, 0) DESC, ri.updated_at DESC, ri.id DESC
 `)
 	if err != nil {
 		return nil, err
@@ -259,7 +292,8 @@ ORDER BY (ri.snoozed_at IS NOT NULL) ASC, ri.updated_at DESC, ri.id DESC
 		var it ReviewItem
 		var snoozed sql.NullInt64
 		var commentCount, draftCount sql.NullInt64
-		if err := rows.Scan(&it.ID, &it.RepoID, &it.RepoPath, &it.Kind, &it.Ref, &it.Title, &it.DiffHash, &it.SizeAdded, &it.SizeDeleted, &it.Agent, &it.CIState, &it.ReviewState, &it.PriorityScore, &it.UpdatedAt, &snoozed, &commentCount, &draftCount); err != nil {
+		var risksJSON string
+		if err := rows.Scan(&it.ID, &it.RepoID, &it.RepoPath, &it.Kind, &it.Ref, &it.Title, &it.DiffHash, &it.SizeAdded, &it.SizeDeleted, &it.Agent, &it.CIState, &it.ReviewState, &it.PriorityScore, &it.UpdatedAt, &snoozed, &commentCount, &draftCount, &risksJSON); err != nil {
 			return nil, err
 		}
 		if snoozed.Valid {
@@ -268,6 +302,7 @@ ORDER BY (ri.snoozed_at IS NOT NULL) ASC, ri.updated_at DESC, ri.id DESC
 		it.CommentCount = int(commentCount.Int64)
 		it.DraftCount = int(draftCount.Int64)
 		it.RepoName = filepath.Base(it.RepoPath)
+		it.RiskSeverity, it.RiskCount = riskSummary(risksJSON)
 		items = append(items, it)
 	}
 	return items, rows.Err()
@@ -341,6 +376,36 @@ func (db *DB) UpdateReviewState(ctx context.Context, itemID int64, state string)
 	return err
 }
 
+func (db *DB) UpdatePriorityScore(ctx context.Context, itemID int64, score float64) error {
+	_, err := db.sql.ExecContext(ctx, `UPDATE review_items SET priority_score = ? WHERE id = ?`, score, itemID)
+	return err
+}
+
+func (db *DB) GetReviewItem(ctx context.Context, itemID int64) (ReviewItem, error) {
+	rows, err := db.sql.QueryContext(ctx, `
+SELECT ri.id, ri.repo_id, r.path, ri.kind, ri.ref, COALESCE(ri.title, ''), COALESCE(ri.diff_hash, ''),
+       COALESCE(ri.size_added, 0), COALESCE(ri.size_deleted, 0), COALESCE(ri.agent, ''),
+       COALESCE(ri.ci_state, ''), COALESCE(ri.review_state, ''), COALESCE(ri.priority_score, 0), ri.updated_at,
+       ri.snoozed_at, 0, 0, COALESCE(a.risks_json, '')
+FROM review_items ri
+JOIN repos r ON r.id = ri.repo_id
+LEFT JOIN annotations a ON a.diff_hash = ri.diff_hash
+WHERE ri.id = ?
+`, itemID)
+	if err != nil {
+		return ReviewItem{}, err
+	}
+	defer rows.Close()
+	items, err := scanItems(rows)
+	if err != nil {
+		return ReviewItem{}, err
+	}
+	if len(items) == 0 {
+		return ReviewItem{}, ErrNotFound
+	}
+	return items[0], nil
+}
+
 func (db *DB) CreateComment(ctx context.Context, itemID int64, file string, line int, body string) (int64, error) {
 	res, err := db.sql.ExecContext(ctx, `
 INSERT INTO comments(item_id, file, line, body, state) VALUES(?, ?, ?, ?, 'draft')
@@ -382,6 +447,70 @@ func (db *DB) ListComments(ctx context.Context, itemID int64, state string) ([]C
 func (db *DB) UpdateCommentState(ctx context.Context, itemID int64, from, to string) error {
 	_, err := db.sql.ExecContext(ctx, `UPDATE comments SET state = ? WHERE item_id = ? AND state = ?`, to, itemID, from)
 	return err
+}
+
+func (db *DB) UpsertAnnotation(ctx context.Context, diffHash string, ann Annotation) error {
+	risks, err := json.Marshal(ann.Risks)
+	if err != nil {
+		return err
+	}
+	impact, err := json.Marshal(ann.TestImpact)
+	if err != nil {
+		return err
+	}
+	_, err = db.sql.ExecContext(ctx, `
+INSERT INTO annotations(diff_hash, risks_json, intent_summary, test_impact_json, model, created_at)
+VALUES(?, ?, ?, ?, ?, ?)
+ON CONFLICT(diff_hash) DO UPDATE SET
+  risks_json=excluded.risks_json,
+  intent_summary=excluded.intent_summary,
+  test_impact_json=excluded.test_impact_json,
+  model=excluded.model,
+  created_at=excluded.created_at
+`, diffHash, string(risks), ann.IntentSummary, string(impact), nullString(ann.Model), ann.CreatedAt)
+	return err
+}
+
+func (db *DB) GetAnnotation(ctx context.Context, diffHash string) (Annotation, bool, error) {
+	var risksJSON, impactJSON string
+	var ann Annotation
+	err := db.sql.QueryRowContext(ctx, `
+SELECT risks_json, intent_summary, test_impact_json, COALESCE(model, ''), COALESCE(created_at, 0)
+FROM annotations WHERE diff_hash = ?
+`, diffHash).Scan(&risksJSON, &ann.IntentSummary, &impactJSON, &ann.Model, &ann.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Annotation{}, false, nil
+	}
+	if err != nil {
+		return Annotation{}, false, err
+	}
+	if err := json.Unmarshal([]byte(risksJSON), &ann.Risks); err != nil {
+		return Annotation{}, false, err
+	}
+	if err := json.Unmarshal([]byte(impactJSON), &ann.TestImpact); err != nil {
+		return Annotation{}, false, err
+	}
+	return ann, true, nil
+}
+
+func (db *DB) SetSetting(ctx context.Context, key, value string) error {
+	_, err := db.sql.ExecContext(ctx, `
+INSERT INTO settings(key, value) VALUES(?, ?)
+ON CONFLICT(key) DO UPDATE SET value=excluded.value
+`, key, value)
+	return err
+}
+
+func (db *DB) GetSetting(ctx context.Context, key string) (string, bool, error) {
+	var value string
+	err := db.sql.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return value, true, nil
 }
 
 func (db *DB) CountReviewItems(ctx context.Context) (int, error) {
@@ -445,6 +574,15 @@ func (db *DB) migrate(ctx context.Context) error {
 		if _, err := db.sql.ExecContext(ctx, `PRAGMA user_version = 2`); err != nil {
 			return err
 		}
+		v = 2
+	}
+	if v < 3 {
+		if _, err := db.sql.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+			return err
+		}
+		if _, err := db.sql.ExecContext(ctx, `PRAGMA user_version = 3`); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -458,4 +596,58 @@ func nullString(s string) any {
 		return nil
 	}
 	return s
+}
+
+func scanItems(rows *sql.Rows) ([]ReviewItem, error) {
+	var items []ReviewItem
+	for rows.Next() {
+		var it ReviewItem
+		var snoozed sql.NullInt64
+		var commentCount, draftCount sql.NullInt64
+		var risksJSON string
+		if err := rows.Scan(&it.ID, &it.RepoID, &it.RepoPath, &it.Kind, &it.Ref, &it.Title, &it.DiffHash, &it.SizeAdded, &it.SizeDeleted, &it.Agent, &it.CIState, &it.ReviewState, &it.PriorityScore, &it.UpdatedAt, &snoozed, &commentCount, &draftCount, &risksJSON); err != nil {
+			return nil, err
+		}
+		if snoozed.Valid {
+			it.SnoozedAt = &snoozed.Int64
+		}
+		it.CommentCount = int(commentCount.Int64)
+		it.DraftCount = int(draftCount.Int64)
+		it.RepoName = filepath.Base(it.RepoPath)
+		it.RiskSeverity, it.RiskCount = riskSummary(risksJSON)
+		items = append(items, it)
+	}
+	return items, rows.Err()
+}
+
+func riskSummary(raw string) (string, int) {
+	if raw == "" {
+		return "", 0
+	}
+	var risks []Risk
+	if err := json.Unmarshal([]byte(raw), &risks); err != nil || len(risks) == 0 {
+		return "", 0
+	}
+	best := ""
+	for _, r := range risks {
+		if severityRank(r.Severity) > severityRank(best) {
+			best = r.Severity
+		}
+	}
+	return best, len(risks)
+}
+
+func severityRank(s string) int {
+	switch s {
+	case "critical":
+		return 4
+	case "high":
+		return 3
+	case "medium":
+		return 2
+	case "low":
+		return 1
+	default:
+		return 0
+	}
 }

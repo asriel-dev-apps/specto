@@ -10,6 +10,7 @@ import (
 
 	"github.com/asriel-dev-apps/specto/internal/ghx"
 	"github.com/asriel-dev-apps/specto/internal/gitx"
+	"github.com/asriel-dev-apps/specto/internal/priority"
 	"github.com/asriel-dev-apps/specto/internal/store"
 )
 
@@ -72,6 +73,7 @@ func (r Runner) Refresh(ctx context.Context) (Result, error) {
 					ReviewState: "open",
 					UpdatedAt:   wt.UpdatedAt,
 				}
+				item.PriorityScore = r.score(ctx, item)
 				if _, err := r.db.UpsertReviewItem(ctx, item); err != nil {
 					mu.Lock()
 					result.Errors = append(result.Errors, err)
@@ -124,6 +126,7 @@ func (r Runner) Refresh(ctx context.Context) (Result, error) {
 				if item.UpdatedAt == 0 {
 					item.UpdatedAt = time.Now().Unix()
 				}
+				item.PriorityScore = r.score(ctx, item)
 				if _, err := r.db.UpsertReviewItem(ctx, item); err != nil {
 					mu.Lock()
 					result.Errors = append(result.Errors, err)
@@ -191,6 +194,7 @@ func (r Runner) RefreshPullRequests(ctx context.Context) (Result, error) {
 			if item.UpdatedAt == 0 {
 				item.UpdatedAt = time.Now().Unix()
 			}
+			item.PriorityScore = r.score(ctx, item)
 			if _, err := r.db.UpsertReviewItem(ctx, item); err != nil {
 				result.Errors = append(result.Errors, err)
 				continue
@@ -206,6 +210,16 @@ func (r Runner) RefreshPullRequests(ctx context.Context) (Result, error) {
 	}
 	result.Items = queue
 	return result, nil
+}
+
+func (r Runner) score(ctx context.Context, item store.ReviewItem) float64 {
+	var ann *store.Annotation
+	if item.DiffHash != "" {
+		if cached, ok, err := r.db.GetAnnotation(ctx, item.DiffHash); err == nil && ok {
+			ann = &cached
+		}
+	}
+	return priority.Score(item, ann, time.Now())
 }
 
 func (r Result) Status() string {

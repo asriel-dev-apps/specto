@@ -2,12 +2,14 @@ package ui
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/asriel-dev-apps/specto/internal/actions"
+	"github.com/asriel-dev-apps/specto/internal/annotate"
 	"github.com/asriel-dev-apps/specto/internal/inventory"
 	"github.com/asriel-dev-apps/specto/internal/store"
 )
@@ -56,6 +58,25 @@ func (r *recordGH) MergePullRequest(context.Context, string, string, int) error 
 type countRefresh struct {
 	full int
 	pr   int
+}
+
+type mockAnnotator struct {
+	calls int
+	ann   *annotate.Annotation
+}
+
+func (m *mockAnnotator) Annotate(context.Context, annotate.Request) (*annotate.Annotation, error) {
+	m.calls++
+	if m.ann != nil {
+		return m.ann, nil
+	}
+	return &annotate.Annotation{
+		Risks:         []annotate.Risk{{File: "a.txt", LineStart: 1, LineEnd: 1, Severity: "high", Reason: "risk"}},
+		IntentSummary: "summary",
+		TestImpact:    annotate.TestImpact{Affected: []string{"TestA"}, MissingCoverage: []string{"edge"}},
+		Model:         "mock",
+		CreatedAt:     time.Now().Unix(),
+	}, nil
 }
 
 func (c *countRefresh) Refresh(context.Context) (inventory.Result, error) {
@@ -213,6 +234,67 @@ func TestPollingTickRefreshesInventory(t *testing.T) {
 	}
 }
 
+func TestAnnotationConsentNoDoesNotSendAndYesSavesAndRuns(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "test-key")
+	ann := &mockAnnotator{}
+	m := openReview(t, uiFixtureWithAnnotator(t, ann))
+	model, _ := m.Update(key("a"))
+	m = model.(Model)
+	if !m.confirmAnnotate {
+		t.Fatal("consent dialog not shown")
+	}
+	model, _ = m.Update(key("n"))
+	m = model.(Model)
+	if ann.calls != 0 {
+		t.Fatalf("annotator calls after n=%d", ann.calls)
+	}
+
+	model, _ = m.Update(key("a"))
+	m = model.(Model)
+	model, cmd := m.Update(key("y"))
+	m = model.(Model)
+	if cmd == nil {
+		t.Fatal("y did not return annotation command")
+	}
+	msg := cmd()
+	model, _ = m.Update(msg)
+	m = model.(Model)
+	if ann.calls != 1 {
+		t.Fatalf("annotator calls=%d, want 1", ann.calls)
+	}
+	value, ok, err := m.db.GetSetting(context.Background(), "annotate_consent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || value != "yes" {
+		t.Fatalf("consent setting value=%q ok=%v", value, ok)
+	}
+}
+
+func TestAnnotationPanelAndGutterMarkerAfterFetch(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "test-key")
+	ann := &mockAnnotator{}
+	m := openReview(t, uiFixtureWithAnnotator(t, ann))
+	if err := m.db.SetSetting(context.Background(), "annotate_consent", "yes"); err != nil {
+		t.Fatal(err)
+	}
+	model, cmd := m.Update(key("a"))
+	m = model.(Model)
+	if cmd == nil {
+		t.Fatal("a did not return annotation command")
+	}
+	msg := cmd()
+	model, _ = m.Update(msg)
+	m = model.(Model)
+	view := m.reviewView()
+	if !strings.Contains(view, "annotation") || !strings.Contains(view, "risk") {
+		t.Fatalf("annotation panel not rendered:\n%s", view)
+	}
+	if !strings.Contains(m.viewport.View(), "!") {
+		t.Fatalf("gutter marker missing:\n%s", m.viewport.View())
+	}
+}
+
 func uiFixture(t *testing.T) Model {
 	t.Helper()
 	db, err := store.Open(":memory:")
@@ -233,6 +315,24 @@ func uiFixture(t *testing.T) Model {
 		}
 	}
 	return New(db, noRefresh{}, diffGit{}, diffGH{})
+}
+
+func uiFixtureWithAnnotator(t *testing.T, ann Annotator) Model {
+	t.Helper()
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, err := db.UpsertRepo(context.Background(), "/tmp/repo", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.UpsertReviewItem(context.Background(), store.ReviewItem{
+		RepoID: repo.ID, Kind: "worktree", Ref: "one", Title: "one", DiffHash: "hash", UpdatedAt: time.Now().Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return NewWithOptions(db, noRefresh{}, diffGit{}, diffGH{}, Options{Annotator: ann})
 }
 
 func prFixture(t *testing.T, gh GitHub) Model {

@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -13,8 +14,10 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"github.com/asriel-dev-apps/specto/internal/actions"
+	"github.com/asriel-dev-apps/specto/internal/annotate"
 	"github.com/asriel-dev-apps/specto/internal/diffview"
 	"github.com/asriel-dev-apps/specto/internal/inventory"
+	"github.com/asriel-dev-apps/specto/internal/priority"
 	"github.com/asriel-dev-apps/specto/internal/store"
 	"github.com/asriel-dev-apps/specto/internal/watch"
 )
@@ -36,11 +39,16 @@ type PullRequestInventory interface {
 	RefreshPullRequests(context.Context) (inventory.Result, error)
 }
 
+type Annotator interface {
+	Annotate(context.Context, annotate.Request) (*annotate.Annotation, error)
+}
+
 type Model struct {
 	db        *store.DB
 	inv       Inventory
 	git       Git
 	gh        GitHub
+	annotator Annotator
 	queue     []store.ReviewItem
 	selected  int
 	screen    string
@@ -64,9 +72,14 @@ type Model struct {
 	comments     []store.Comment
 	commentIndex int
 
-	confirmMerge bool
-	pollInterval time.Duration
-	watchEvents  <-chan watch.Msg
+	confirmMerge      bool
+	confirmAnnotate   bool
+	annotating        bool
+	annotationPanel   bool
+	annotation        *annotate.Annotation
+	pendingAnnotation store.ReviewItem
+	pollInterval      time.Duration
+	watchEvents       <-chan watch.Msg
 }
 
 type queueMsg struct {
@@ -92,11 +105,19 @@ type actionMsg struct {
 	err    error
 }
 
+type annotationMsg struct {
+	ann       *annotate.Annotation
+	status    string
+	showPanel bool
+	err       error
+}
+
 type pollMsg struct{}
 
 type Options struct {
 	PollInterval time.Duration
 	WatchEvents  <-chan watch.Msg
+	Annotator    Annotator
 }
 
 var (
@@ -121,11 +142,16 @@ func NewWithOptions(db *store.DB, inv Inventory, git Git, gh GitHub, opts Option
 	if opts.PollInterval == 0 {
 		opts.PollInterval = 60 * time.Second
 	}
+	ann := opts.Annotator
+	if ann == nil {
+		ann = annotate.NewClaude(db)
+	}
 	return Model{
 		db:           db,
 		inv:          inv,
 		git:          git,
 		gh:           gh,
+		annotator:    ann,
 		queue:        items,
 		screen:       "queue",
 		status:       status,
@@ -183,6 +209,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.hunkIndex = 0
 		m.fileIndex = 0
 		m.current = msg.item
+		if ann, ok, err := m.db.GetAnnotation(context.Background(), msg.item.DiffHash); err == nil && ok {
+			m.annotation = fromStoreAnnotation(ann)
+			m.annotationPanel = false
+		} else {
+			m.annotation = nil
+			m.annotationPanel = false
+		}
 		m.screen = "review"
 		m.status = "review"
 		m.updateViewport()
@@ -202,6 +235,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.status = msg.status
 		return m, m.reloadQueueCmd()
+	case annotationMsg:
+		m.annotating = false
+		if msg.err != nil {
+			m.status = msg.err.Error()
+			return m, nil
+		}
+		m.annotation = msg.ann
+		if m.screen == "review" && msg.showPanel {
+			m.annotationPanel = true
+		}
+		m.status = msg.status
+		m.updateViewport()
+		return m, m.reloadQueueCmd()
 	case pollMsg:
 		m.status = "polling"
 		return m, tea.Batch(m.pollRefreshCmd(), m.pollCmd())
@@ -217,6 +263,26 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateInput(msg)
 		}
 		key := msg.String()
+		if m.confirmAnnotate {
+			switch key {
+			case "y":
+				m.confirmAnnotate = false
+				m.annotating = true
+				if err := m.db.SetSetting(context.Background(), "annotate_consent", "yes"); err != nil {
+					m.annotating = false
+					m.status = err.Error()
+					return m, nil
+				}
+				m.status = "annotating"
+				return m, m.annotationCmd(m.pendingAnnotation, m.screen == "review")
+			case "n", "esc":
+				m.confirmAnnotate = false
+				m.status = "annotation cancelled"
+				return m, nil
+			default:
+				return m, nil
+			}
+		}
 		if m.zPending {
 			m.zPending = false
 			if key == "a" {
@@ -280,6 +346,11 @@ func (m Model) updateQueue(key string) (tea.Model, tea.Cmd) {
 	case "r":
 		m.status = "refreshing"
 		return m, m.refreshCmd()
+	case "a":
+		if len(m.queue) == 0 || m.selected >= len(m.queue) {
+			return m, nil
+		}
+		return m.startAnnotation(m.queue[m.selected], false)
 	case "enter":
 		if len(m.queue) == 0 || m.selected >= len(m.queue) {
 			return m, nil
@@ -363,6 +434,13 @@ func (m Model) updateReview(key string) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m, m.feedbackCmd(m.current)
+	case "a":
+		if m.annotation != nil {
+			m.annotationPanel = !m.annotationPanel
+			m.updateViewport()
+			return m, nil
+		}
+		return m.startAnnotation(m.current, true)
 	case "j":
 		m.moveHunk(1)
 	case "k":
@@ -382,6 +460,29 @@ func (m Model) updateReview(key string) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+func (m Model) startAnnotation(item store.ReviewItem, showPanel bool) (tea.Model, tea.Cmd) {
+	if m.annotating {
+		m.status = "annotation already running"
+		return m, nil
+	}
+	if os.Getenv("ANTHROPIC_API_KEY") == "" {
+		m.status = "APIキー未設定"
+		return m, nil
+	}
+	if value, ok, err := m.db.GetSetting(context.Background(), "annotate_consent"); err != nil {
+		m.status = err.Error()
+		return m, nil
+	} else if !ok || value != "yes" {
+		m.confirmAnnotate = true
+		m.pendingAnnotation = item
+		m.status = "diff の内容が Anthropic API に送信されます（保存されません/ゼロ保持ではない点は Anthropic のポリシーに従う）。続行しますか? y/n"
+		return m, nil
+	}
+	m.annotating = true
+	m.status = "annotating"
+	return m, m.annotationCmd(item, showPanel)
 }
 
 func (m Model) refreshCmd() tea.Cmd {
@@ -505,42 +606,66 @@ func (m Model) updateInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m Model) openDiffCmd(item store.ReviewItem) tea.Cmd {
 	return func() tea.Msg {
-		key := item.Kind + ":" + item.DiffHash
-		if cached, ok := m.diffCache[key]; ok {
-			return diffMsg{cacheKey: key, item: item, diff: cached}
-		}
-		var (
-			diff string
-			err  error
-		)
-		if item.Kind == "pr" {
-			repos, repoErr := m.db.ListRepos(context.Background())
-			if repoErr != nil {
-				return diffMsg{item: item, err: repoErr}
-			}
-			var repo store.Repo
-			for _, r := range repos {
-				if r.ID == item.RepoID {
-					repo = r
-					break
-				}
-			}
-			if repo.GitHubOwner == nil || repo.GitHubName == nil {
-				return diffMsg{item: item, err: fmt.Errorf("repo has no GitHub origin")}
-			}
-			n, parseErr := strconv.Atoi(item.Ref)
-			if parseErr != nil {
-				return diffMsg{item: item, err: parseErr}
-			}
-			diff, err = m.gh.PullRequestDiff(context.Background(), *repo.GitHubOwner, *repo.GitHubName, n)
-		} else {
-			diff, err = m.git.Diff(context.Background(), item.RepoPath, item.Ref)
-		}
+		diff, err := m.diffForItem(item)
 		if err != nil {
 			return diffMsg{item: item, err: err}
 		}
-		return diffMsg{cacheKey: key, item: item, diff: diff}
+		return diffMsg{cacheKey: item.Kind + ":" + item.DiffHash, item: item, diff: diff}
 	}
+}
+
+func (m Model) annotationCmd(item store.ReviewItem, showPanel bool) tea.Cmd {
+	return func() tea.Msg {
+		diff, err := m.diffForItem(item)
+		if err != nil {
+			return annotationMsg{err: err, showPanel: showPanel}
+		}
+		prepared, trunc := annotate.PrepareDiff(diff)
+		hash := item.DiffHash
+		if hash == "" {
+			hash = annotate.HashDiff(diff)
+		}
+		ann, err := m.annotator.Annotate(context.Background(), annotate.Request{
+			Diff:       prepared,
+			DiffHash:   hash,
+			Repo:       item.RepoName,
+			Title:      item.Title,
+			Truncation: trunc,
+		})
+		if err != nil {
+			return annotationMsg{err: err, showPanel: showPanel}
+		}
+		storeAnn := toStoreAnnotation(*ann)
+		if err := m.db.UpsertAnnotation(context.Background(), hash, storeAnn); err != nil {
+			return annotationMsg{err: err, showPanel: showPanel}
+		}
+		if fresh, err := m.db.GetReviewItem(context.Background(), item.ID); err == nil {
+			_ = m.db.UpdatePriorityScore(context.Background(), item.ID, priority.Score(fresh, &storeAnn, time.Now()))
+		}
+		return annotationMsg{ann: ann, status: "annotation ready", showPanel: showPanel}
+	}
+}
+
+func (m Model) diffForItem(item store.ReviewItem) (string, error) {
+	key := item.Kind + ":" + item.DiffHash
+	if cached, ok := m.diffCache[key]; ok {
+		return cached, nil
+	}
+	if item.Kind == "pr" {
+		repo, err := m.repoFor(item.RepoID)
+		if err != nil {
+			return "", err
+		}
+		if repo.GitHubOwner == nil || repo.GitHubName == nil {
+			return "", fmt.Errorf("repo has no GitHub origin")
+		}
+		n, err := strconv.Atoi(item.Ref)
+		if err != nil {
+			return "", err
+		}
+		return m.gh.PullRequestDiff(context.Background(), *repo.GitHubOwner, *repo.GitHubName, n)
+	}
+	return m.git.Diff(context.Background(), item.RepoPath, item.Ref)
 }
 
 func (m Model) loadCommentsCmd() tea.Cmd {
@@ -641,20 +766,28 @@ func (m *Model) updateViewport() {
 	if m.screen != "review" || m.viewport.Width() == 0 {
 		return
 	}
+	if m.annotation != nil {
+		m.viewport.SetContentLines(m.doc.RenderWithRisks(m.collapsed, toDiffRisks(m.annotation.Risks)))
+		return
+	}
 	m.viewport.SetContentLines(m.doc.Render(m.collapsed))
 }
 
 func (m Model) queueView() string {
 	var b strings.Builder
-	b.WriteString(headerStyle.Render("kind repo title +/- ci age agent") + "\n")
+	b.WriteString(headerStyle.Render("kind repo title +/- ci score risk age agent") + "\n")
 	for i, item := range m.queue {
 		comment := ""
 		if item.DraftCount > 0 {
 			comment = fmt.Sprintf(" c:%d", item.DraftCount)
 		}
-		line := fmt.Sprintf("%-8s %-14s %-34s +%d/-%d %-8s %-8s %s%s",
+		risk := "-"
+		if item.RiskCount > 0 {
+			risk = fmt.Sprintf("%s:%d", item.RiskSeverity, item.RiskCount)
+		}
+		line := fmt.Sprintf("%-8s %-14s %-28s +%d/-%d %-8s %5.1f %-10s %-8s %s%s",
 			item.Kind, item.RepoName, truncate(item.Title, 34), item.SizeAdded, item.SizeDeleted,
-			blank(item.CIState), age(item.UpdatedAt), blank(item.Agent), comment)
+			blank(item.CIState), item.PriorityScore, risk, age(item.UpdatedAt), blank(item.Agent), comment)
 		if item.SnoozedAt != nil {
 			line = statusStyle.Render(line)
 		}
@@ -684,17 +817,83 @@ func (m Model) reviewView() string {
 			b.WriteString(fmt.Sprintf("%s%s:%d %s", prefix, c.File, c.Line, truncate(c.Body, max(20, m.width-16))))
 		}
 	}
+	if m.annotationPanel && m.annotation != nil {
+		b.WriteString("\n")
+		b.WriteString(annotationView(m.annotation, max(20, m.width-4)))
+	}
 	if m.inputMode == "comment" || m.inputMode == "review_body" {
 		b.WriteString("\n")
 		b.WriteString(m.input.View())
 	}
 	b.WriteString("\n")
-	help := "  j/k hunk J/K file c comment C comments R review M merge F feedback za fold esc queue"
+	help := "  j/k hunk J/K file a annotate c comment C comments R review M merge F feedback za fold esc queue"
 	if m.confirmMerge {
 		help = "  y merge / n cancel"
 	}
+	if m.confirmAnnotate {
+		help = "  y send / n cancel"
+	}
 	b.WriteString(statusStyle.Render(m.status + help))
 	return b.String()
+}
+
+func annotationView(ann *annotate.Annotation, width int) string {
+	var b strings.Builder
+	b.WriteString(headerStyle.Render("annotation"))
+	b.WriteString("\nintent: ")
+	b.WriteString(truncate(strings.ReplaceAll(ann.IntentSummary, "\n", " / "), width))
+	if len(ann.Risks) > 0 {
+		b.WriteString("\nrisks")
+		for _, r := range ann.Risks {
+			b.WriteString("\n")
+			b.WriteString(fmt.Sprintf("- %s %s:%d-%d %s", r.Severity, r.File, r.LineStart, r.LineEnd, truncate(r.Reason, max(10, width-24))))
+		}
+	}
+	if len(ann.TestImpact.Affected) > 0 || len(ann.TestImpact.MissingCoverage) > 0 {
+		b.WriteString("\ntests: ")
+		b.WriteString(truncate(strings.Join(ann.TestImpact.Affected, ", "), width))
+		if len(ann.TestImpact.MissingCoverage) > 0 {
+			b.WriteString("\nmissing: ")
+			b.WriteString(truncate(strings.Join(ann.TestImpact.MissingCoverage, ", "), width))
+		}
+	}
+	return b.String()
+}
+
+func toDiffRisks(risks []annotate.Risk) []diffview.Risk {
+	out := make([]diffview.Risk, 0, len(risks))
+	for _, r := range risks {
+		out = append(out, diffview.Risk{File: r.File, LineStart: r.LineStart, LineEnd: r.LineEnd, Severity: r.Severity})
+	}
+	return out
+}
+
+func toStoreAnnotation(ann annotate.Annotation) store.Annotation {
+	risks := make([]store.Risk, 0, len(ann.Risks))
+	for _, r := range ann.Risks {
+		risks = append(risks, store.Risk{File: r.File, LineStart: r.LineStart, LineEnd: r.LineEnd, Severity: r.Severity, Reason: r.Reason})
+	}
+	return store.Annotation{
+		Risks:         risks,
+		IntentSummary: ann.IntentSummary,
+		TestImpact:    store.TestImpact{Affected: ann.TestImpact.Affected, MissingCoverage: ann.TestImpact.MissingCoverage},
+		Model:         ann.Model,
+		CreatedAt:     ann.CreatedAt,
+	}
+}
+
+func fromStoreAnnotation(ann store.Annotation) *annotate.Annotation {
+	risks := make([]annotate.Risk, 0, len(ann.Risks))
+	for _, r := range ann.Risks {
+		risks = append(risks, annotate.Risk{File: r.File, LineStart: r.LineStart, LineEnd: r.LineEnd, Severity: r.Severity, Reason: r.Reason})
+	}
+	return &annotate.Annotation{
+		Risks:         risks,
+		IntentSummary: ann.IntentSummary,
+		TestImpact:    annotate.TestImpact{Affected: ann.TestImpact.Affected, MissingCoverage: ann.TestImpact.MissingCoverage},
+		Model:         ann.Model,
+		CreatedAt:     ann.CreatedAt,
+	}
 }
 
 func age(ts int64) string {
